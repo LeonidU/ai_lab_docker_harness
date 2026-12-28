@@ -1,0 +1,8 @@
+work/
+results/
+tests/
+.git/
+.pytest_cache/
+__pycache__/
+*.pyc
+README.md

@@ -1,0 +1,23 @@
+# Основное окружение образа: AutoDock Vina и PandaDock.
+# Здесь живёт и сам харнесс (harness/dock.py), поэтому окружение держим на
+# свежем Python и свежем torch, собранном под CUDA 12.8.
+name: dock
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  # RDKit из conda-forge: у pip-колёс regularly ломается сборка с openbabel рядом
+  - rdkit=2025.03.3
+  - openbabel=3.1.1
+  - numpy=2.1.*
+  - scipy=1.14.*
+  - pip:
+      # torch 2.9.1 с PyPI собран под CUDA 12.8 (проверено 2026-12-28).
+      # Если нужен другой CUDA-рантайм, меняется здесь и в ARG CUDA_IMAGE.
+      - torch==2.9.1
+      - vina==1.2.7
+      - meeko==0.6.1
+      - pandadock==5.0.1
+      - pandas>=2.2
+      - biopython>=1.83
