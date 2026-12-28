@@ -17,7 +17,9 @@ dependencies:
       # Если нужен другой CUDA-рантайм, меняется здесь и в ARG CUDA_IMAGE.
       - torch==2.9.1
       - vina==1.2.7
-      - meeko==0.6.1
+      # meeko 0.6.x требует Python <3.12, поэтому 0.9.0: в нём тот же
+      # mk_prepare_ligand.py, которым харнесс готовит лиганд для Vina
+      - meeko==0.9.0
       - pandadock==5.0.1
       - pandas>=2.2
       - biopython>=1.83

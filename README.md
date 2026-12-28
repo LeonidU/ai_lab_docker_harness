@@ -1,9 +1,9 @@
 # ai_lab_docker_harness
 
-Docker-образ с тремя докерами для `artificial_lab`: **AutoDock Vina**, **DiffDock**
-и **PandaDock**. Снаружи у него один вход — команда `dock`, которая принимает
-рецептор, лиганд и бокс, а возвращает одинаковый JSON со списком поз и оценок,
-каким бы движком ни считали.
+Docker-образы с докерами для `artificial_lab`: **AutoDock Vina**, **PandaDock**,
+**DiffDock** и **NeuralPLexer**. Снаружи у всех один и тот же вход — команда
+`dock`, которая принимает рецептор, лиганд и бокс, а возвращает одинаковый JSON
+со списком поз и оценок, каким бы движком ни считали.
 
 ```
 docker build -t ai-lab-dock:latest .
@@ -12,64 +12,83 @@ docker run --rm --gpus all -v $PWD/work:/work ai-lab-dock:latest \
     vina -r receptor.pdb -l "CCO" --center 10 20 30 --size 20 20 20
 ```
 
-## Что внутри
+## Три образа и почему их три
 
-Базовый образ — `nvidia/cuda:12.8.1-cudnn-runtime-ubuntu22.04` (меняется через
-`--build-arg CUDA_IMAGE=...`, годится любой более свежий тег). Внутри два
-окружения micromamba, потому что в одно эти пакеты не помещаются:
+| Образ | Dockerfile | Движки | База | torch |
+|---|---|---|---|---|
+| `ai-lab-dock` | `Dockerfile` | `vina`, `pandadock` | CUDA 12.8.1 + cuDNN | 2.9.1 (CUDA 12.8) |
+| `ai-lab-diffdock` | `Dockerfile.diffdock` | `diffdock` | CUDA 12.8.1 + cuDNN | 1.13.1+cu117 |
+| `ai-lab-neuralplexer` | `Dockerfile.neuralplexer` | `neuralplexer` | CUDA 11.7.1 devel | 1.13.1+cu117 |
 
-| Окружение  | Python | torch                   | Что в нём |
-|------------|--------|-------------------------|-----------|
-| `dock`     | 3.12   | 2.9.1 (сборка CUDA 12.8)| `vina` 1.2.7, `pandadock` 5.0.1, RDKit, Open Babel, Meeko, сам харнесс |
-| `diffdock` | 3.9.18 | 1.13.1+cu117            | DiffDock (коммит `85c49b6`) и колёса PyG под этот torch |
+DiffDock и NeuralPLexer закреплены авторами на torch 1.13.1 с CUDA 11.7, а
+PandaDock требует `torch>=2` — в одном окружении это не живёт. У DiffDock
+компилировать нечего (колёса torch и PyG берутся готовыми), поэтому его образ
+стоит на свежей базе CUDA 12.8: внутри колеса свой рантайм CUDA 11.7, а драйвер
+обратно совместим. NeuralPLexer дополнительно требует **openfold** и
+**pytorch3d**, а их надо собирать тем же nvcc, под который собран торч, поэтому
+у него база — CUDA 11.7 devel. Готовый образ при этом нормально работает на
+драйвере CUDA 12.8+.
 
-DiffDock закреплён авторами на torch 1.13.1 и собранных под него
-`torch-scatter`/`torch-cluster`/`torch-sparse` (на PyPI они лежат только
-исходниками, поэтому берутся готовые колёса с `data.pyg.org`), а PandaDock хочет
-`torch>=2`. Поэтому DiffDock живёт отдельно, и харнесс зовёт его через
-`micromamba run -n diffdock`.
+Требование «CUDA 12.8 и новее» относится к драйверу и к основному образу, а не к
+каждому пакету внутри.
 
-Колёса `cu117` нормально работают на драйвере под CUDA 12.8: внутри колеса свой
-рантайм CUDA 11.7, а драйвер обратно совместим. Требование «CUDA 12.8 и новее»
-относится к драйверу и базовому образу, а не к каждому пакету внутри.
-
-Чего в образе нет: **openfold** и `fair-esm[esmfold]`. Они нужны DiffDock только
-для входа `--protein_sequence` (фолдинг прямо внутри DiffDock) и требуют сборки
-CUDA-ядер под 11.7. Харнесс такой вход не поддерживает — на вход подаётся
-готовый PDB, что для нашей задачи и нужно. Эмбеддинги ESM2-650M, которые DiffDock
-использует всегда, в образе есть.
+Чего нет в образе DiffDock: openfold и `fair-esm[esmfold]`. Они нужны только для
+входа `--protein_sequence` (фолдинг прямо внутри DiffDock) и требуют сборки
+CUDA-ядер под 11.7. Харнесс такой вход не поддерживает — на вход подаётся готовый
+PDB. Эмбеддинги ESM2-650M, которые DiffDock и NeuralPLexer используют всегда, в
+образах есть.
 
 ## Сборка
 
 ```bash
 docker build -t ai-lab-dock:latest .
+docker build -f Dockerfile.diffdock -t ai-lab-diffdock:latest .
+docker build -f Dockerfile.neuralplexer -t ai-lab-neuralplexer:latest .
 
 # другой CUDA, без весов в образе, другие архитектуры GPU:
 docker build -t ai-lab-dock:latest \
-  --build-arg CUDA_IMAGE=nvidia/cuda:12.9.1-cudnn-runtime-ubuntu22.04 \
-  --build-arg DOWNLOAD_MODELS=0 --build-arg PREFETCH_ESM=0 \
+  --build-arg CUDA_IMAGE=nvidia/cuda:12.9.1-cudnn-runtime-ubuntu22.04 .
+docker build -f Dockerfile.diffdock -t ai-lab-diffdock:latest \
+  --build-arg DOWNLOAD_MODELS=0 --build-arg PREFETCH_ESM=0 .
+docker build -f Dockerfile.neuralplexer -t ai-lab-neuralplexer:latest \
   --build-arg TORCH_CUDA_ARCH_LIST="8.9" .
 ```
 
 Аргументы сборки:
 
-- `CUDA_IMAGE` — базовый образ, по умолчанию CUDA 12.8.1 + cuDNN runtime.
-- `DIFFDOCK_REF` — коммит DiffDock.
-- `DOWNLOAD_MODELS=1` — положить веса DiffDock (~1 ГБ) в образ, чтобы первый
+- `CUDA_IMAGE` — базовый образ.
+- `DIFFDOCK_REF`, `NEURALPLEXER_REF`, `OPENFOLD_REF` — коммиты исходников.
+- `DOWNLOAD_MODELS=1` (DiffDock) — положить веса (~1 ГБ) в образ, чтобы первый
   запуск не ходил в сеть. С `0` DiffDock скачает их сам в
   `/opt/diffdock/workdir` при первом прогоне.
 - `PREFETCH_ESM=1` — положить веса ESM2-650M (~2.6 ГБ) в образ.
-- `TORCH_CUDA_ARCH_LIST` — архитектуры GPU (`8.9` — RTX 4060/4090, `8.6` —
-  Ampere, `9.0` — Hopper).
+- `TORCH_CUDA_ARCH_LIST` (NeuralPLexer) — архитектуры GPU для сборки расширений:
+  `8.9` — RTX 4060/4090, `8.6` — Ampere. CUDA 11.7 новее Ada не умеет, Hopper
+  (`9.0`) в этот образ добавить нельзя.
 
-GPU при сборке не нужен, нужна только сеть. Куда образ ходит при сборке:
+GPU при сборке не нужен, нужна только сеть. Куда образы ходят при сборке:
 `micro.mamba.pm`, `conda.anaconda.org`, `pypi.org`, `files.pythonhosted.org`,
-`download.pytorch.org`, `data.pyg.org`, `github.com`,
-`dl.fbaipublicfiles.com` (веса ESM2). Итоговый размер — около 20 ГБ с весами.
+`download.pytorch.org`, `data.pyg.org`, `github.com`, `dl.fbaipublicfiles.com`
+(веса ESM2). Размер: основной образ около 8 ГБ, DiffDock около 12 ГБ,
+NeuralPLexer около 15 ГБ. Сборка NeuralPLexer самая долгая — в ней собираются
+openfold и pytorch3d.
 
-Сборка в этом репозитории ещё не проверялась на машине с GPU: образ собирается
-у Леонида, а тесты (`pytest -q`) покрывают только логику харнесса и клиента,
-которая работает без контейнера.
+### Веса NeuralPLexer
+
+Чекпойнты лежат на Zenodo ([10.5281/zenodo.10373581](https://doi.org/10.5281/zenodo.10373581))
+под лицензией **CC BY-NC-SA 4.0 — только некоммерческое использование**, поэтому
+в образ они не кладутся. Скачай архив и смонтируй папку `models`:
+
+```bash
+docker run --rm --gpus all \
+  -v $PWD/work:/work \
+  -v /data/neuralplexer/models:/opt/neuralplexer/models:ro \
+  ai-lab-neuralplexer:latest \
+  neuralplexer -r receptor.pdb -l ligand.sdf --samples 16
+```
+
+Либо положи чекпойнт внутрь рабочей папки и передай `--checkpoint`. Если
+чекпойнта нет, харнесс скажет об этом прямо, а не упадёт где-то внутри модели.
 
 ## Запуск
 
@@ -93,8 +112,13 @@ docker run --rm --gpus all -v $PWD/work:/work --user $(id -u):$(id -g) ai-lab-do
             --autobox-ligand reference.pdb --device cuda
 
 # DiffDock: бокс не нужен, карман ищет сам
-docker run --rm --gpus all -v $PWD/work:/work --user $(id -u):$(id -g) ai-lab-dock:latest \
-  diffdock -r receptor.pdb -l ligand.sdf --samples 10
+docker run --rm --gpus all -v $PWD/work:/work --user $(id -u):$(id -g) \
+  ai-lab-diffdock:latest diffdock -r receptor.pdb -l ligand.sdf --samples 10
+
+# NeuralPLexer: генерирует комплекс целиком, вместе с конформацией белка
+docker run --rm --gpus all -v $PWD/work:/work -v /data/npx/models:/opt/neuralplexer/models:ro \
+  --user $(id -u):$(id -g) ai-lab-neuralplexer:latest \
+  neuralplexer -r receptor.pdb -l ligand.sdf --samples 16 --chunk-size 4
 ```
 
 Лиганд — либо файл в `/work` (`.sdf`, `.mol`, `.mol2`, `.pdb`, `.pdbqt`), либо
@@ -104,6 +128,10 @@ PDBQT через Open Babel, `-xr`, заряды Gasteiger).
 
 `--user $(id -u):$(id -g)` стоит добавлять всегда, иначе результаты в `work/`
 окажутся собственностью root.
+
+Движок не из этого образа (например, `diffdock` в основном) даёт понятную
+ошибку со списком доступных движков: какие работают, образ знает из переменной
+`DOCK_ENGINES`.
 
 ### Общие ключи
 
@@ -117,19 +145,21 @@ PDBQT через Open Babel, `-xr`, заряды Gasteiger).
 | `--autobox-ligand файл`, `--autobox-pad` | бокс по координатам эталонного лиганда |
 | `--poses`, `--exhaustiveness`, `--seed`, `--cpu` | параметры поиска |
 
-Отдельно: `--scoring vina\|vinardo\|ad4` у Vina (`ad4` требует заранее
-посчитанных карт и из харнесса пока не настраивается), `--pandadock-scoring`,
-`--n-chains`, `--rescoring mmgbsa` у PandaDock, `--samples`, `--batch-size`,
-`--save-visualisation` у DiffDock.
+Отдельно по движкам: `--scoring vina|vinardo|ad4` у Vina (`ad4` требует заранее
+посчитанных карт и из харнесса пока не настраивается); `--pandadock-scoring`,
+`--n-chains`, `--rescoring mmgbsa` у PandaDock; `--samples`, `--batch-size`,
+`--save-visualisation` у DiffDock; `--samples`, `--chunk-size`, `--num-steps`,
+`--sampler`, `--checkpoint`, `--template` у NeuralPLexer.
 
 ### Видеопамять
 
-Перед запуском харнесс смотрит, сколько свободно на карте: DiffDock просит
-около 6 ГБ, PandaDock — около 2 ГБ. Если не хватает, в stderr уходит строка с
-тем, сколько свободно и сколько нужно, и предложением уменьшить
-`--samples`/`--n-chains`, пересчитать на CPU или арендовать GPU (vast.ai).
-PandaDock в режиме `auto` при этом сам уходит на CPU, DiffDock — нет: на CPU он
-считает часами, поэтому честнее попробовать GPU и упасть.
+Перед запуском харнесс смотрит, сколько свободно на карте: NeuralPLexer просит
+около 8 ГБ, DiffDock — около 6 ГБ, PandaDock — около 2 ГБ. Если не хватает, в
+stderr уходит строка с тем, сколько свободно и сколько нужно, и предложением
+уменьшить `--samples`/`--chunk-size`/`--n-chains`, пересчитать на CPU или
+арендовать GPU (vast.ai). PandaDock в режиме `auto` при этом сам уходит на CPU,
+а DiffDock и NeuralPLexer — нет: на CPU они считают часами, поэтому честнее
+попробовать GPU и упасть.
 
 ## Что возвращается
 
@@ -158,8 +188,10 @@ PandaDock в режиме `auto` при этом сам уходит на CPU, D
 
 `score_kind` у движков разный и сравнивать числа между ними напрямую нельзя:
 `affinity_kcal_mol` у Vina (меньше — лучше), `pandadock_score` у PandaDock,
-`diffdock_confidence` у DiffDock (больше — лучше). Позы всегда отсортированы по
-рангу движка.
+`diffdock_confidence` у DiffDock (больше — лучше), `neuralplexer_plddt` у
+NeuralPLexer (больше — лучше). Позы всегда отсортированы по рангу движка. У
+NeuralPLexer у каждой позы есть ещё `receptor_file` — конформация белка для этой
+же позы, потому что он предсказывает комплекс целиком.
 
 Коды возврата: `0` — успех, `1` — ошибка запуска или докинга, `2` — неверные
 аргументы.
@@ -167,16 +199,17 @@ PandaDock в режиме `auto` при этом сам уходит на CPU, D
 ## Вызов из artificial_lab
 
 В [`client/docking_image.py`](client/docking_image.py) лежит клиент на одной
-стандартной библиотеке: он собирает `docker run`, переводит пути хоста в пути
-внутри `/work` и разбирает `result.json`. Файл рассчитан на то, чтобы его
-скопировать в `src/agentlab/tools/` и обернуть инструментом агента
-(`dock.vina`, `dock.diffdock`, `dock.pandadock`).
+стандартной библиотеке: он собирает `docker run`, сам выбирает нужный образ для
+движка, переводит пути хоста в пути внутри `/work` и разбирает `result.json`.
+Файл рассчитан на то, чтобы его скопировать в `src/agentlab/tools/` и обернуть
+инструментом агента.
 
 ```python
 from pathlib import Path
 from docking_image import DockingImage
 
-image = DockingImage(work_dir=Path("runs/42/docking"))   # эта папка станет /work
+image = DockingImage(work_dir=Path("runs/42/docking"),          # эта папка станет /work
+                     neuralplexer_models=Path("/data/npx/models"))
 print(image.info()["gpu"])
 
 res = image.vina(receptor="receptor.pdb", ligand="CCO",
@@ -184,7 +217,12 @@ res = image.vina(receptor="receptor.pdb", ligand="CCO",
 best = res["poses"][0]["score"]
 
 res = image.diffdock(receptor="receptor.pdb", ligand="ligand.sdf", samples=10)
+res = image.neuralplexer(receptor="receptor.pdb", ligand="ligand.sdf", samples=16)
 ```
+
+Имена образов переопределяются полями `image`, `diffdock_image`,
+`neuralplexer_image` или переменными окружения `AI_LAB_DOCK_IMAGE`,
+`AI_LAB_DIFFDOCK_IMAGE`, `AI_LAB_NEURALPLEXER_IMAGE`.
 
 Если движок не отработал, клиент бросает `DockingImageError` с текстом ошибки из
 `result.json`, а предупреждения харнесса (в том числе про видеопамять)
@@ -193,9 +231,12 @@ res = image.diffdock(receptor="receptor.pdb", ligand="ligand.sdf", samples=10)
 ## Разработка
 
 ```bash
-pytest -q          # тесты харнесса и клиента, образ и GPU не нужны
+pytest -q          # тесты харнесса и клиента, образы и GPU не нужны
 ```
 
 Что проверяется без образа: разбор аргументов, расчёт бокса по эталонному
-лиганду, выбор устройства и предупреждение про видеопамять, запись
-`result.json` при ошибке, сборка команды `docker run` в клиенте.
+лиганду, выбор устройства и предупреждение про видеопамять, ошибка при вызове
+движка не из этого образа, запись `result.json` при ошибке, выбор образа и
+сборка команды `docker run` в клиенте.
+
+Сборка образов в этой среде не проверялась: ни демона Docker, ни GPU тут нет.
