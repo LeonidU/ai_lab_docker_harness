@@ -1,4 +1,5 @@
 #!/bin/sh
-# Точка входа образа: харнесс всегда работает в окружении `dock`.
-# DiffDock он зовёт сам через `micromamba run -n diffdock`.
-exec micromamba run -n dock python /opt/harness/dock.py "$@"
+# Точка входа образа. В каком окружении micromamba живёт харнесс, зависит от
+# образа: в основном это `dock`, в образах DiffDock и NeuralPLexer — окружение
+# самого движка (DOCK_HARNESS_ENV).
+exec micromamba run -n "${DOCK_HARNESS_ENV:-dock}" python /opt/harness/dock.py "$@"

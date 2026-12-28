@@ -1,0 +1,45 @@
+# Окружение NeuralPLexer. Стек задан авторами: torch 1.13.1+cu117, torch-scatter
+# под него, openfold и pytorch3d (ставятся отдельно в Dockerfile.neuralplexer,
+# потому что их надо собирать) и power-spherical.
+#
+# Два отличия от NeuralPLexer-requirements.txt в репозитории авторов:
+#   - power-spherical там прописан как git+https://git@github.com/... — с таким
+#     адресом pip уходит в ssh и падает, поэтому здесь обычный https;
+#   - fair-esm там стоит из git по обрезанному хешу, здесь релиз 2.0.0 с PyPI.
+name: neuralplexer
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.9.18
+  - pip
+  - setuptools=69.5.1
+  - biopython
+  - prody=2.2.0
+  - rdkit=2022.03.3
+  - openbabel=3.1.1
+  - numpy=1.23.*
+  - scipy=1.9.*
+  - pandas=1.5.*
+  - networkx=2.8.4
+  - msgpack-python
+  - msgpack-numpy
+  - python-lmdb
+  - dm-tree
+  - ml-collections
+  - hydra-core=1.1.1
+  - deprecated
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cu117
+      - --find-links https://data.pyg.org/whl/torch-1.13.1+cu117.html
+      - torch==1.13.1+cu117
+      - torchvision==0.14.1+cu117
+      - torch-scatter==2.1.0+pt113cu117
+      - pytorch-lightning==1.9.5
+      - fairscale
+      - mendeleev
+      - fair-esm==2.0.0
+      - power-spherical @ git+https://github.com/zrqiao/power_spherical.git@290b1630c5f84e3bb0d61711046edcf6e47200d4
+      - dllogger @ git+https://github.com/NVIDIA/dllogger.git@0540a43971f4a8a16693a9de9de73c1072020769
+      - rmsd
+      - tqdm

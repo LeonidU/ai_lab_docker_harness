@@ -1,0 +1,98 @@
+# Образ с NeuralPLexer. Отдельный, и база тут старая — CUDA 11.7 devel.
+#
+# Почему не 12.8, как в основном образе: NeuralPLexer закреплён на torch
+# 1.13.1+cu117 и требует openfold и pytorch3d, а их надо компилировать тем же
+# nvcc, под который собран торч. Свежего toolkit тут не хватит — nvcc 12.x не
+# соберёт расширения под torch 1.13. Готовый образ при этом нормально работает
+# на драйвере CUDA 12.8+: драйвер обратно совместим.
+#
+#   docker build -f Dockerfile.neuralplexer -t ai-lab-neuralplexer:latest .
+#   docker run --rm --gpus all -v $PWD/work:/work ai-lab-neuralplexer:latest \
+#       neuralplexer -r receptor.pdb -l ligand.sdf --samples 16
+#
+# Веса модели лежат на Zenodo (10.5281/zenodo.10373581) под лицензией
+# CC BY-NC-SA 4.0 — только некоммерческое использование. В образ они не
+# кладутся: скачай архив сам и смонтируй папку models в /opt/neuralplexer/models
+# либо передай путь ключом --checkpoint (путь внутри /work).
+
+ARG CUDA_IMAGE=nvidia/cuda:11.7.1-devel-ubuntu22.04
+FROM ${CUDA_IMAGE}
+
+ARG DEBIAN_FRONTEND=noninteractive
+# Коммит NeuralPLexer: master на 2025-10-06.
+ARG NEURALPLEXER_REF=52ecb394fa89b683548174275403771bf4620429
+# Коммит openfold, на который ссылаются требования NeuralPLexer.
+ARG OPENFOLD_REF=103d0370ad9ce07579c20fa9c889a632f9b16618
+# Архитектуры GPU для сборки расширений: 8.6 — Ampere, 8.9 — Ada (RTX 4060/4090).
+# CUDA 11.7 новее Ada не умеет, Hopper (9.0) сюда добавить нельзя.
+ARG TORCH_CUDA_ARCH_LIST="8.6;8.9"
+# Веса ESM2-650M (~2.6 ГБ): NeuralPLexer берёт из них эмбеддинги белка.
+ARG PREFETCH_ESM=1
+
+ENV MAMBA_ROOT_PREFIX=/opt/micromamba \
+    PATH=/opt/bin:$PATH \
+    DOCK_ENGINES=neuralplexer \
+    DOCK_HARNESS_ENV=neuralplexer \
+    NEURALPLEXER_CHECKPOINT=/opt/neuralplexer/models/complex_structure_prediction.ckpt \
+    TORCH_HOME=/opt/caches/torch \
+    MPLCONFIGDIR=/tmp/mpl \
+    PYTHONUNBUFFERED=1 \
+    TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST}
+
+RUN apt-get update -y \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates curl bzip2 unzip git tini procps build-essential ninja-build \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p /opt/bin \
+ && curl -Ls https://micro.mamba.pm/api/micromamba/linux-64/latest \
+      | tar -xj -C /opt/bin --strip-components=1 bin/micromamba \
+ && micromamba --version
+
+COPY env/neuralplexer.yml /opt/env/neuralplexer.yml
+RUN micromamba create -y -f /opt/env/neuralplexer.yml && micromamba clean -afy
+
+# openfold: авторы NeuralPLexer правят стандарт C++ на 17, иначе сборка падает.
+RUN git clone https://github.com/aqlaboratory/openfold /tmp/openfold \
+ && cd /tmp/openfold \
+ && git checkout --detach ${OPENFOLD_REF} \
+ && sed -i 's/std=c++14/std=c++17/g' setup.py \
+ && micromamba run -n neuralplexer pip install --no-cache-dir --no-build-isolation . \
+ && rm -rf /tmp/openfold
+
+# pytorch3d собираем без CUDA: NeuralPLexer использует из него только
+# corresponding_points_alignment, обычную torch-операцию, которая и так считает
+# на том устройстве, где лежат тензоры. CUDA-ядра pytorch3d тут не нужны, а
+# сборка без них короче на десятки минут.
+RUN FORCE_CUDA=0 micromamba run -n neuralplexer \
+      pip install --no-cache-dir --no-build-isolation \
+        "git+https://github.com/facebookresearch/pytorch3d.git@v0.7.4"
+
+RUN git clone https://github.com/zrqiao/NeuralPLexer /opt/neuralplexer \
+ && cd /opt/neuralplexer \
+ && git checkout --detach ${NEURALPLEXER_REF} \
+ && rm -rf .git \
+ && micromamba run -n neuralplexer pip install --no-cache-dir --no-deps -e . \
+ && micromamba run -n neuralplexer python -c "import neuralplexer; print('neuralplexer импортируется')"
+
+RUN if [ "${PREFETCH_ESM}" = "1" ]; then \
+      mkdir -p ${TORCH_HOME} \
+      && micromamba run -n neuralplexer python -c \
+         "import esm; esm.pretrained.esm2_t33_650M_UR50D(); print('ESM2-650M готов')"; \
+    else echo "веса ESM2 не кладём в образ"; fi
+
+COPY harness/ /opt/harness/
+RUN chmod +x /opt/harness/dock /opt/harness/dock.py \
+ && ln -s /opt/harness/dock /usr/local/bin/dock \
+ && mkdir -p /opt/caches /opt/neuralplexer/models \
+ && chmod -R a+rX /opt/harness /opt/neuralplexer /opt/caches
+
+WORKDIR /work
+VOLUME ["/work"]
+
+LABEL org.opencontainers.image.title="ai-lab-neuralplexer" \
+      org.opencontainers.image.description="NeuralPLexer для artificial_lab" \
+      org.opencontainers.image.source="https://github.com/LeonidU/ai_lab_docker_harness"
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/dock"]
+CMD ["info"]

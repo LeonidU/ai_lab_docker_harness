@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""Харнесс образа: один вход для трёх докеров.
+"""Харнесс образа: один вход для всех докеров.
 
-Зачем он есть. У Vina, DiffDock и PandaDock разные входы (pdbqt против pdb,
-SMILES против sdf), разные выходы и разные окружения. artificial_lab не должен
-про это знать: он запускает контейнер, передаёт рецептор, лиганд и бокс, а
-обратно получает один и тот же JSON со списком поз и оценок.
+Зачем он есть. У движков разные входы (pdbqt против pdb, SMILES против sdf),
+разные выходы и несовместимые окружения. artificial_lab не должен про это знать:
+он запускает контейнер, передаёт рецептор, лиганд и бокс, а обратно получает
+один и тот же JSON со списком поз и оценок.
+
+Один и тот же файл лежит в трёх образах, а какие движки в нём работают, говорит
+переменная DOCK_ENGINES: `vina,pandadock` в основном образе, `diffdock` и
+`neuralplexer` — в своих. Движок не из этого образа даёт понятную ошибку, а не
+загадочный ImportError.
 
     dock info
     dock selftest
-    dock vina      --receptor rec.pdb --ligand "CCO" --center 10 20 30 --size 20 20 20
-    dock pandadock --receptor rec.pdb --ligand lig.sdf --center 10 20 30 --size 20 20 20
-    dock diffdock  --receptor rec.pdb --ligand "CCO"
+    dock vina         --receptor rec.pdb --ligand "CCO" --center 10 20 30 --size 20 20 20
+    dock pandadock    --receptor rec.pdb --ligand lig.sdf --center 10 20 30 --size 20 20 20
+    dock diffdock     --receptor rec.pdb --ligand "CCO"
+    dock neuralplexer --receptor rec.pdb --ligand lig.sdf --samples 16
 
 Контракт по файлам: всё, что нужно прогону, лежит под /work (монтируется с
 хоста). Результат — <out>/result.json, он же печатается в stdout последней
@@ -32,11 +38,21 @@ import time
 from pathlib import Path
 
 DIFFDOCK_DIR = Path(os.environ.get("DIFFDOCK_DIR", "/opt/diffdock"))
+NEURALPLEXER_CHECKPOINT = os.environ.get(
+    "NEURALPLEXER_CHECKPOINT", "/opt/neuralplexer/models/complex_structure_prediction.ckpt")
 WORK = Path(os.environ.get("DOCK_WORK", "/work"))
 
+# В каком окружении micromamba живёт каждый движок.
+ENGINE_ENV = {"vina": "dock", "pandadock": "dock", "diffdock": "diffdock",
+              "neuralplexer": "neuralplexer"}
+
 # Сколько свободной видеопамяти просит каждый движок. Числа с запасом по опыту
-# прогонов: DiffDock держит ESM2-650M плюс диффузию, PandaDock — только батч поз.
-VRAM_GB = {"diffdock": 6.0, "pandadock": 2.0, "vina": 0.0}
+# прогонов: DiffDock и NeuralPLexer держат ESM2-650M плюс диффузию,
+# PandaDock — только батч поз.
+VRAM_GB = {"diffdock": 6.0, "neuralplexer": 8.0, "pandadock": 2.0, "vina": 0.0}
+
+# Движки на CPU, которые на GPU уходят часами: им не предлагаем молча CPU.
+GPU_ONLY = {"diffdock", "neuralplexer"}
 
 VAST_HINT = (
     "Видеопамяти на этой карте не хватает ({free:.1f} ГБ свободно, нужно около "
@@ -76,6 +92,13 @@ def run(cmd: list[str], log, cwd: Path | None = None, env: dict | None = None) -
 
 def micromamba(env_name: str, *args: str) -> list[str]:
     return ["micromamba", "run", "-n", env_name, *args]
+
+
+def available_engines() -> list[str]:
+    """Какие движки есть в этом образе (переменная DOCK_ENGINES)."""
+    raw = os.environ.get("DOCK_ENGINES", "")
+    names = [n.strip() for n in raw.split(",") if n.strip()]
+    return [n for n in names if n in ENGINE_ENV] or list(ENGINE_ENV)
 
 
 def gpu_state() -> dict:
@@ -119,11 +142,11 @@ def pick_device(requested: str, engine: str, gpu: dict) -> str:
     free = gpu.get("free_gb", 0.0)
     if need and free < need:
         print(VAST_HINT.format(free=free, need=need), file=sys.stderr)
-        if requested == "auto" and engine != "diffdock":
+        if requested == "auto" and engine not in GPU_ONLY:
             print("Переключаюсь на CPU.", file=sys.stderr)
             return "cpu"
-        # DiffDock на CPU считает часы — лучше честно попробовать GPU и упасть,
-        # чем молча уйти в бесконечный расчёт.
+        # DiffDock и NeuralPLexer на CPU считают часы — лучше честно попробовать
+        # GPU и упасть, чем молча уйти в бесконечный расчёт.
     return "cuda"
 
 
@@ -359,7 +382,7 @@ def engine_diffdock(args, out: Path, log, device: str) -> dict:
         # Единственный надёжный способ спрятать карту от inference.py
         env["CUDA_VISIBLE_DEVICES"] = ""
     cmd = micromamba(
-        "diffdock", "python", "inference.py",
+        ENGINE_ENV["diffdock"], "python", "inference.py",
         "--config", "default_inference_args.yaml",
         "--protein_path", str(receptor),
         "--ligand_description", ligand,
@@ -395,63 +418,153 @@ def engine_diffdock(args, out: Path, log, device: str) -> dict:
     }
 
 
-ENGINES = {"vina": engine_vina, "pandadock": engine_pandadock, "diffdock": engine_diffdock}
+def engine_neuralplexer(args, out: Path, log, device: str) -> dict:
+    """NeuralPLexer: совместное предсказание структуры комплекса белок-лиганд.
+
+    Бокс не нужен — модель генерирует комплекс целиком. Веса в образ не кладутся
+    (Zenodo, лицензия CC BY-NC-SA, только некоммерческое использование), поэтому
+    путь к чекпойнту берётся из --checkpoint или из NEURALPLEXER_CHECKPOINT.
+    """
+    receptor = Path(args.receptor).resolve()
+    checkpoint = Path(args.checkpoint or NEURALPLEXER_CHECKPOINT)
+    if not checkpoint.exists():
+        raise DockError(
+            f"нет чекпойнта NeuralPLexer по пути {checkpoint}. Скачай веса с Zenodo "
+            "(10.5281/zenodo.10373581, лицензия CC BY-NC-SA, некоммерческое "
+            "использование) и смонтируй папку models в /opt/neuralplexer/models либо "
+            "передай путь ключом --checkpoint")
+    ligand = args.ligand
+    if Path(ligand).exists():
+        ligand = str(Path(ligand).resolve())
+
+    npx_out = out / "neuralplexer"
+    npx_out.mkdir(parents=True, exist_ok=True)
+    cmd = micromamba(
+        ENGINE_ENV["neuralplexer"], "neuralplexer-inference",
+        "--task", "batched_structure_sampling",
+        "--input-receptor", str(receptor),
+        "--input-ligand", ligand,
+        "--out-path", str(npx_out),
+        "--model-checkpoint", str(checkpoint),
+        "--n-samples", str(args.samples),
+        "--chunk-size", str(args.chunk_size),
+        "--num-steps", str(args.num_steps),
+        "--sampler", args.sampler,
+        "--separate-pdb",
+        "--rank-outputs-by-confidence",
+    )
+    if args.template:
+        template = Path(args.template).resolve()
+        if not template.exists():
+            raise DockError(f"нет файла шаблона {template}")
+        cmd += ["--use-template", "--input-template", str(template)]
+    if device == "cuda":
+        cmd.append("--cuda")
+    run(cmd, log, cwd=out)
+
+    # С --rank-outputs-by-confidence файлы называются lig_rank1_plddt0.87….sdf,
+    # рядом лежат prot_rank1_plddt….pdb — конформации белка для той же позы.
+    poses = []
+    for sdf in npx_out.glob("lig_rank*_plddt*.sdf"):
+        stem = sdf.stem
+        rank = int(stem.split("_")[1].removeprefix("rank"))
+        plddt = float(stem.split("plddt")[1])
+        protein = next(iter(npx_out.glob(f"prot_rank{rank}_plddt*.pdb")), None)
+        poses.append({"rank": rank, "score": round(plddt, 4),
+                      "score_kind": "neuralplexer_plddt",
+                      "file": str(sdf.relative_to(out)),
+                      "receptor_file": str(protein.relative_to(out)) if protein else None})
+    poses.sort(key=lambda p: p["rank"])
+    if not poses:
+        raise DockError(f"NeuralPLexer не оставил ни одной позы в {npx_out}")
+    return {
+        "poses": poses,
+        "box": None,
+        "files": {k: v for k, v in {
+            "ligands_all": "neuralplexer/lig_all.sdf"
+            if (npx_out / "lig_all.sdf").exists() else None,
+            "proteins_all": "neuralplexer/prot_all.pdb"
+            if (npx_out / "prot_all.pdb").exists() else None,
+        }.items() if v},
+        "params": {"n_samples": args.samples, "chunk_size": args.chunk_size,
+                   "num_steps": args.num_steps, "sampler": args.sampler,
+                   "checkpoint": str(checkpoint), "template": args.template,
+                   "device": device},
+    }
+
+
+ENGINES = {"vina": engine_vina, "pandadock": engine_pandadock,
+           "diffdock": engine_diffdock, "neuralplexer": engine_neuralplexer}
 
 
 # ------------------------------------------------------------------ info/selftest
 
 
-def collect_info() -> dict:
-    def version(env_name: str, code: str) -> str:
-        try:
-            r = subprocess.run(micromamba(env_name, "python", "-c", code),
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               text=True, timeout=300)
-            return r.stdout.strip() or "?"
-        except Exception as e:  # pragma: no cover
-            return f"ошибка: {e}"
+def _version(env_name: str, code: str) -> str:
+    try:
+        r = subprocess.run(micromamba(env_name, "python", "-c", code),
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           text=True, timeout=300)
+        return r.stdout.strip() or "?"
+    except Exception as e:  # pragma: no cover
+        return f"ошибка: {e}"
 
-    gpu = gpu_state()
-    weights = DIFFDOCK_DIR / "workdir" / "v1.1" / "score_model"
+
+def _esm_in_image() -> bool:
     esm = Path(os.environ.get("TORCH_HOME", "/opt/caches/torch")) / "hub" / "checkpoints"
+    return any(esm.glob("esm2_t33_650M*")) if esm.exists() else False
+
+
+def engine_info(engine: str) -> dict:
+    """Что известно про один движок: версия, веса, вспомогательные утилиты."""
+    env_name = ENGINE_ENV[engine]
+    if engine == "vina":
+        return {"version": _version(env_name, "import vina; print(vina.__version__)"),
+                "obabel": shutil.which("obabel") is not None,
+                "meeko": shutil.which("mk_prepare_ligand.py") is not None}
+    if engine == "pandadock":
+        return {"version": _version(
+            env_name, "import importlib.metadata as m; print(m.version('pandadock'))")}
+    if engine == "diffdock":
+        return {"torch": _version(env_name, "import torch; print(torch.__version__)"),
+                "code": (DIFFDOCK_DIR / "inference.py").exists(),
+                "weights": (DIFFDOCK_DIR / "workdir" / "v1.1" / "score_model").exists(),
+                "esm2_650M": _esm_in_image()}
+    return {"torch": _version(env_name, "import torch; print(torch.__version__)"),
+            "code": _version(env_name, "import neuralplexer; print('ok')") == "ok",
+            "checkpoint": Path(NEURALPLEXER_CHECKPOINT).exists(),
+            "esm2_650M": _esm_in_image()}
+
+
+def collect_info() -> dict:
+    engines = available_engines()
     return {
-        "image": "ai-lab-dock",
-        "engines": {
-            "vina": version("dock", "import vina; print(vina.__version__)"),
-            "pandadock": version("dock", "import importlib.metadata as m; print(m.version('pandadock'))"),
-            "diffdock": {
-                "torch": version("diffdock", "import torch; print(torch.__version__)"),
-                "weights": weights.exists(),
-                "esm2_650M": any(esm.glob("esm2_t33_650M*")) if esm.exists() else False,
-            },
-        },
-        "python": {
-            "dock": version("dock", "import sys; print(sys.version.split()[0])"),
-            "diffdock": version("diffdock", "import sys; print(sys.version.split()[0])"),
-        },
-        "gpu": gpu,
+        "image": os.environ.get("DOCK_IMAGE_NAME", "ai-lab-dock"),
+        "engines": {name: engine_info(name) for name in engines},
+        "python": {ENGINE_ENV[name]: _version(ENGINE_ENV[name],
+                                              "import sys; print(sys.version.split()[0])")
+                   for name in engines},
+        "gpu": gpu_state(),
         "work_dir": str(WORK),
-        "vram_required_gb": VRAM_GB,
+        "vram_required_gb": {name: VRAM_GB[name] for name in engines},
     }
 
 
 def do_selftest() -> int:
-    """Проверка без расчётов: окружения на месте, импорты живые, веса лежат."""
+    """Проверка без расчётов: окружение на месте, импорты живые, веса лежат."""
     info = collect_info()
-    checks = [
-        ("vina импортируется", not info["engines"]["vina"].startswith("ошибка")),
-        ("pandadock импортируется", not info["engines"]["pandadock"].startswith("ошибка")),
-        ("torch в окружении diffdock", not info["engines"]["diffdock"]["torch"].startswith("ошибка")),
-        ("obabel на месте", shutil.which("obabel") is not None),
-        ("mk_prepare_ligand.py на месте", shutil.which("mk_prepare_ligand.py") is not None),
-        ("inference.py DiffDock на месте", (DIFFDOCK_DIR / "inference.py").exists()),
-        ("веса DiffDock в образе", info["engines"]["diffdock"]["weights"]),
-        ("веса ESM2-650M в образе", info["engines"]["diffdock"]["esm2_650M"]),
-    ]
+    # Чекпойнт NeuralPLexer монтируется снаружи: в образе его нет и это нормально,
+    # поэтому в самопроверке он только показывается, но её не валит.
+    soft = {"checkpoint"}
     ok = True
-    for name, passed in checks:
-        print(f"[{'ok ' if passed else 'НЕТ'}] {name}")
-        ok = ok and passed
+    for name, state in info["engines"].items():
+        for key, value in state.items():
+            passed = (value is True if isinstance(value, bool)
+                      else not str(value).startswith("ошибка"))
+            mark = "ok " if passed else ("   " if key in soft else "НЕТ")
+            shown = value if not isinstance(value, bool) else ("есть" if value else "нет")
+            print(f"[{mark}] {name}: {key} — {shown}")
+            ok = ok and (passed or key in soft)
     gpu = info["gpu"]
     print(f"[{'ok ' if gpu.get('available') else '   '}] GPU: "
           + (f"{gpu['name']}, свободно {gpu['free_gb']} из {gpu['total_gb']} ГБ"
@@ -465,7 +578,9 @@ def do_selftest() -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="dock", description="Докинг в контейнере: vina, pandadock, diffdock")
+        prog="dock",
+        description="Докинг в контейнере. В этом образе работают движки: "
+                    + ", ".join(available_engines()))
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("info", help="что есть в образе и виден ли GPU (JSON)")
@@ -508,6 +623,18 @@ def build_parser() -> argparse.ArgumentParser:
     dd.add_argument("--samples", type=int, default=10, help="поз на комплекс")
     dd.add_argument("--batch-size", type=int, default=10)
     dd.add_argument("--save-visualisation", action="store_true")
+
+    npx = sub.add_parser("neuralplexer",
+                         help="NeuralPLexer (нужен GPU; бокс не нужен, выдаёт и белок)")
+    common(npx, needs_box=False)
+    npx.add_argument("--samples", type=int, default=16, help="сколько конформаций сгенерировать")
+    npx.add_argument("--chunk-size", type=int, default=4, help="сколько считать параллельно")
+    npx.add_argument("--num-steps", type=int, default=40, help="шагов диффузии")
+    npx.add_argument("--sampler", default="langevin_simulated_annealing")
+    npx.add_argument("--checkpoint", default=None,
+                     help=f"чекпойнт модели, по умолчанию {NEURALPLEXER_CHECKPOINT}")
+    npx.add_argument("--template", default=None,
+                     help="структура-шаблон рецептора (PDB), необязательно")
     return p
 
 
@@ -536,6 +663,10 @@ def main(argv: list[str] | None = None) -> int:
         "log": "dock.log",
     }
     try:
+        if args.command not in available_engines():
+            raise DockError(
+                f"движка {args.command} нет в этом образе; в нём работают: "
+                + ", ".join(available_engines()))
         if not Path(args.receptor).exists():
             raise DockError(f"нет файла рецептора {args.receptor}")
         device = pick_device(args.device, args.command, gpu)

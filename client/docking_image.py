@@ -13,6 +13,13 @@
 
 Пути рецептора и лиганда указываются относительно work_dir: именно эта папка
 монтируется в контейнер как /work. Абсолютный путь внутрь work_dir тоже годится.
+
+Образов три, и клиент сам выбирает нужный: `ai-lab-dock` (Vina и PandaDock),
+`ai-lab-diffdock` и `ai-lab-neuralplexer`. DiffDock и NeuralPLexer вынесены в
+свои образы, потому что закреплены на старом torch с CUDA 11.7. Имена образов
+переопределяются полями `image`, `diffdock_image`, `neuralplexer_image` или
+переменными окружения AI_LAB_DOCK_IMAGE, AI_LAB_DIFFDOCK_IMAGE,
+AI_LAB_NEURALPLEXER_IMAGE.
 """
 from __future__ import annotations
 
@@ -24,6 +31,9 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 DEFAULT_IMAGE = os.environ.get("AI_LAB_DOCK_IMAGE", "ai-lab-dock:latest")
+DEFAULT_DIFFDOCK_IMAGE = os.environ.get("AI_LAB_DIFFDOCK_IMAGE", "ai-lab-diffdock:latest")
+DEFAULT_NEURALPLEXER_IMAGE = os.environ.get("AI_LAB_NEURALPLEXER_IMAGE",
+                                            "ai-lab-neuralplexer:latest")
 
 
 class DockingImageError(RuntimeError):
@@ -36,6 +46,10 @@ class DockingImage:
 
     work_dir: Path
     image: str = DEFAULT_IMAGE
+    diffdock_image: str = DEFAULT_DIFFDOCK_IMAGE
+    neuralplexer_image: str = DEFAULT_NEURALPLEXER_IMAGE
+    # Папка с весами NeuralPLexer (с Zenodo): монтируется только в его образ.
+    neuralplexer_models: Path | None = None
     gpus: str | None = "all"          # None — считать на CPU
     docker: str = "docker"
     timeout: float = 24 * 3600
@@ -74,12 +88,25 @@ class DockingImage:
                 "--samples", str(samples), "--batch-size", str(batch_size)]
         return self.run(args, name=name)
 
-    def info(self) -> dict:
-        out = self._docker_run(["info"])
-        return json.loads(out)
+    def neuralplexer(self, receptor: str, ligand: str, *, samples: int = 16,
+                     chunk_size: int = 4, num_steps: int = 40, template: str | None = None,
+                     checkpoint: str | None = None, device: str = "auto",
+                     name: str = "complex", **kw: Any) -> dict:
+        args = ["neuralplexer", *self._common(receptor, ligand, name, device=device, **kw),
+                "--samples", str(samples), "--chunk-size", str(chunk_size),
+                "--num-steps", str(num_steps)]
+        if template:
+            args += ["--template", self._in_work(template)]
+        if checkpoint:
+            args += ["--checkpoint", self._in_work(checkpoint)]
+        return self.run(args, name=name)
 
-    def selftest(self) -> str:
-        return self._docker_run(["selftest"])
+    def info(self, engine: str = "vina") -> dict:
+        """Что в образе этого движка: версии, веса, GPU."""
+        return json.loads(self._docker_run(["info"], engine=engine))
+
+    def selftest(self, engine: str = "vina") -> str:
+        return self._docker_run(["selftest"], engine=engine)
 
     # ------------------------------------------------------------- внутреннее
 
@@ -118,15 +145,23 @@ class DockingImage:
         candidate = self.work_dir / ligand if not Path(ligand).is_absolute() else Path(ligand)
         return self._in_work(ligand) if candidate.exists() else ligand
 
-    def _docker_run(self, args: Iterable[str]) -> str:
+    def image_for(self, engine: str) -> str:
+        return {"diffdock": self.diffdock_image,
+                "neuralplexer": self.neuralplexer_image}.get(engine, self.image)
+
+    def _docker_run(self, args: Iterable[str], engine: str | None = None) -> str:
+        args = list(args)
+        engine = engine or args[0]
         self.work_dir.mkdir(parents=True, exist_ok=True)
         cmd = [self.docker, "run", "--rm",
                "-v", f"{self.work_dir.resolve()}:/work"]
+        if engine == "neuralplexer" and self.neuralplexer_models:
+            cmd += ["-v", f"{Path(self.neuralplexer_models).resolve()}:/opt/neuralplexer/models:ro"]
         if self.gpus:
             cmd += ["--gpus", self.gpus]
         if self.user:
             cmd += ["--user", self.user]
-        cmd += self.extra_run_args + [self.image, *args]
+        cmd += self.extra_run_args + [self.image_for(engine), *args]
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               text=True, timeout=self.timeout)
         if proc.stderr:

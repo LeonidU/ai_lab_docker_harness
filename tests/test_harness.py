@@ -29,13 +29,48 @@ client = _load("docking_image", ROOT / "client" / "docking_image.py")
 # ------------------------------------------------------------------- харнесс
 
 
-def test_parser_knows_three_engines():
+def test_parser_knows_every_engine():
     parser = dock.build_parser()
     args = parser.parse_args(["vina", "-r", "r.pdb", "-l", "CCO",
                               "--center", "1", "2", "3", "--size", "20", "20", "20"])
     assert (args.command, args.center, args.size) == ("vina", [1.0, 2.0, 3.0], [20.0, 20.0, 20.0])
     assert dock.build_parser().parse_args(["diffdock", "-r", "r.pdb", "-l", "CCO"]).samples == 10
-    assert set(dock.ENGINES) == {"vina", "pandadock", "diffdock"}
+    npx = dock.build_parser().parse_args(["neuralplexer", "-r", "r.pdb", "-l", "l.sdf"])
+    assert (npx.samples, npx.chunk_size, npx.num_steps) == (16, 4, 40)
+    assert set(dock.ENGINES) == {"vina", "pandadock", "diffdock", "neuralplexer"}
+
+
+def test_engines_come_from_the_image(monkeypatch):
+    monkeypatch.setenv("DOCK_ENGINES", "vina,pandadock")
+    assert dock.available_engines() == ["vina", "pandadock"]
+    monkeypatch.setenv("DOCK_ENGINES", "neuralplexer")
+    assert dock.available_engines() == ["neuralplexer"]
+    # пустая или мусорная переменная не должна отключать всё разом
+    monkeypatch.setenv("DOCK_ENGINES", "")
+    assert set(dock.available_engines()) == set(dock.ENGINES)
+
+
+def test_engine_from_another_image_fails_clearly(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOCK_ENGINES", "vina,pandadock")
+    receptor = tmp_path / "rec.pdb"
+    receptor.write_text("ATOM\n")
+    out = tmp_path / "out"
+    assert dock.main(["diffdock", "-r", str(receptor), "-l", "CCO",
+                      "--out", str(out), "--device", "cpu"]) == 1
+    result = json.loads((out / "result.json").read_text())
+    assert "нет в этом образе" in result["error"]
+
+
+def test_neuralplexer_without_checkpoint_points_at_zenodo(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOCK_ENGINES", "neuralplexer")
+    receptor = tmp_path / "rec.pdb"
+    receptor.write_text("ATOM\n")
+    out = tmp_path / "out"
+    assert dock.main(["neuralplexer", "-r", str(receptor), "-l", "CCO",
+                      "--out", str(out), "--device", "cpu",
+                      "--checkpoint", str(tmp_path / "нет.ckpt")]) == 1
+    error = json.loads((out / "result.json").read_text())["error"]
+    assert "zenodo" in error.lower() and "CC BY-NC-SA" in error
 
 
 def test_coords_from_pdb_and_sdf(tmp_path):
@@ -86,6 +121,7 @@ def test_box_is_required(tmp_path):
         # потому что на CPU он считает часами
         ("auto", "pandadock", {"available": True, "free_gb": 0.5}, "cpu"),
         ("auto", "diffdock", {"available": True, "free_gb": 0.5}, "cuda"),
+        ("auto", "neuralplexer", {"available": True, "free_gb": 0.5}, "cuda"),
     ],
 )
 def test_pick_device(requested, engine, gpu, expected):
@@ -163,6 +199,30 @@ def test_client_translates_absolute_paths_and_rejects_outsiders(tmp_path, monkey
 
     with pytest.raises(client.DockingImageError, match="вне рабочей папки"):
         image.diffdock(receptor="/etc/hosts", ligand="CCO")
+
+
+def test_client_sends_each_engine_to_its_own_image(tmp_path, monkeypatch):
+    fake = _FakeDocker({"status": "ok", "engine": "neuralplexer", "poses": []})
+    monkeypatch.setattr(client.subprocess, "run", fake)
+    models = tmp_path / "models"
+    models.mkdir()
+    image = client.DockingImage(work_dir=tmp_path, image="dock:t", diffdock_image="dd:t",
+                                neuralplexer_image="npx:t", neuralplexer_models=models)
+    (tmp_path / "rec.pdb").write_text("ATOM\n")
+
+    image.neuralplexer(receptor="rec.pdb", ligand="CCO", samples=4, chunk_size=2)
+    cmd = " ".join(fake.cmd)
+    assert "npx:t" in cmd and "dock:t" not in cmd
+    assert f"{models.resolve()}:/opt/neuralplexer/models:ro" in cmd
+    assert "--samples 4 --chunk-size 2" in cmd
+
+    image.diffdock(receptor="rec.pdb", ligand="CCO")
+    assert "dd:t" in " ".join(fake.cmd)
+    # веса NeuralPLexer монтируются только в его образ
+    assert "/opt/neuralplexer/models" not in " ".join(fake.cmd)
+
+    image.vina(receptor="rec.pdb", ligand="CCO", center=(0, 0, 0), size=(1, 1, 1))
+    assert "dock:t" in " ".join(fake.cmd)
 
 
 def test_client_raises_on_engine_error(tmp_path, monkeypatch):
