@@ -1,0 +1,78 @@
+# Образ анализа структуры белка: DSSP, FreeSASA, fpocket, US-align/TM-align,
+# Foldseek, геометрия в духе MolProbity, gemmi/Biopython.
+#
+# Зачем он отдельно от образа докинга: здесь нет ни CUDA, ни torch — все эти
+# инструменты считают на CPU. База — обычная ubuntu, образ выходит лёгким и
+# собирается на любой машине, в том числе без видеокарты.
+#
+# Сборка:
+#   docker build -f Dockerfile.struct -t ai-lab-struct:latest .
+#   docker build -f Dockerfile.struct --build-arg WITH_CCTBX=0 -t ai-lab-struct:slim .
+# Запуск:
+#   docker run --rm -v $PWD/work:/work ai-lab-struct:latest info
+#   docker run --rm -v $PWD/work:/work ai-lab-struct:latest describe -s model.pdb
+
+ARG BASE_IMAGE=ubuntu:22.04
+FROM ${BASE_IMAGE}
+
+ARG DEBIAN_FRONTEND=noninteractive
+# cctbx-base — это валидация MolProbity (ramalyze, rotalyze, cbetadev,
+# clashscore). Пакет весит около 1.5 ГБ; с WITH_CCTBX=0 образ меньше, а
+# `struct geometry` считает только быстрые проверки (контакты, разрывы цепи,
+# омега-углы, целостность боковых цепей).
+ARG WITH_CCTBX=1
+
+ENV MAMBA_ROOT_PREFIX=/opt/micromamba \
+    PATH=/opt/micromamba/bin:/opt/bin:$PATH \
+    MPLCONFIGDIR=/tmp/mpl \
+    PYTHONUNBUFFERED=1
+
+RUN apt-get update -y \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates curl bzip2 unzip git tini procps \
+ && rm -rf /var/lib/apt/lists/*
+
+# ------------------------------------------------------------------ micromamba
+RUN mkdir -p /opt/bin \
+ && curl -Ls https://micro.mamba.pm/api/micromamba/linux-64/latest \
+      | tar -xj -C /opt/bin --strip-components=1 bin/micromamba \
+ && micromamba --version
+
+# ------------------------------------------------------------------ окружение
+COPY env/struct.yml /opt/env/struct.yml
+RUN micromamba create -y -f /opt/env/struct.yml && micromamba clean -afy
+
+# Отдельным слоем, чтобы выключение cctbx не пересобирало всё окружение.
+RUN if [ "${WITH_CCTBX}" = "1" ]; then \
+      micromamba install -y -n struct -c conda-forge cctbx-base python=3.12 \
+      && micromamba clean -afy \
+      && micromamba run -n struct python -c \
+         "from mmtbx.validation import ramalyze; print('mmtbx.validation на месте')"; \
+    else echo "cctbx не ставим: геометрия без MolProbity"; fi
+
+# ------------------------------------------------------------------ харнесс
+COPY harness/struct /opt/harness/struct
+COPY harness/structure.py /opt/harness/structure.py
+RUN chmod +x /opt/harness/struct /opt/harness/structure.py \
+ && ln -s /opt/harness/struct /usr/local/bin/struct \
+ && chmod -R a+rX /opt/harness
+
+# Базы Foldseek в образ не кладём: PDB весит десятки гигабайт, а AFDB — сотни.
+# Монтируй их снаружи: -v /srv/foldseek:/databases, и дальше --db /databases/pdb.
+# Скачиваются они одной командой на хосте или здесь же:
+#   docker run --rm -v /srv/foldseek:/databases ai-lab-struct \
+#       foldseek-download --db pdb --dir /databases
+ENV FOLDSEEK_DB_DIR=/databases
+VOLUME ["/databases"]
+
+# Контейнер работает в /work: туда монтируется рабочая папка прогона.
+# Запускать с --user $(id -u):$(id -g), иначе результаты будут принадлежать root.
+WORKDIR /work
+VOLUME ["/work"]
+
+LABEL org.opencontainers.image.title="ai-lab-struct" \
+      org.opencontainers.image.description="DSSP, FreeSASA, fpocket, US-align, Foldseek и проверка геометрии для artificial_lab" \
+      org.opencontainers.image.source="https://github.com/LeonidU/ai_lab_docker_harness"
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/struct"]
+CMD ["info"]

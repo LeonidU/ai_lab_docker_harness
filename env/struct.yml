@@ -1,0 +1,35 @@
+# Окружение образа анализа структуры. Всё считается на CPU, CUDA не нужна.
+#
+# Версии проверены по channeldata conda-forge и bioconda 2026-12-29.
+# Пины нестрогие там, где пакет — бинарник без Python ABI: обновление такого
+# пакета ничего не ломает, а жёсткий пин превращает пересборку в квест.
+name: struct
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.12
+  - pip
+  # --- вторичная структура и доступность
+  - dssp=4.6.*            # бинарник mkdssp
+  - freesasa=2.2.*        # CLI freesasa, умеет --format=json
+  - freesasa-python=2.2.*  # тот же FreeSASA как модуль Python
+  # --- полости и карманы
+  - fpocket=4.2.*
+  # --- выравнивание структур и поиск гомологов по структуре
+  - usalign                # US-align
+  - tmalign                # TM-align (ставим отдельно: в usalign его может не быть)
+  - foldseek
+  # --- геометрия в духе MolProbity
+  # cctbx-base даёт mmtbx.validation: ramalyze, rotalyze, cbetadev, clashscore.
+  # Пакет тяжёлый (~1.5 ГБ), выключается через ARG WITH_CCTBX=0.
+  - probe=2.18             # нужен clashscore
+  - reduce=4.15            # расстановка водородов перед проверкой контактов
+  # --- работа с PDB/mmCIF и химия
+  - gemmi=0.7.*
+  - biopython=1.88
+  - pdb-tools
+  - propka=3.5.*           # pKa остатков: подсказка про состояние His/Asp/Glu
+  - numpy=2.*
+  - scipy=1.14.*
+  - pandas>=2.2

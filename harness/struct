@@ -1,0 +1,3 @@
+#!/bin/sh
+# Точка входа образа анализа структуры: всё живёт в окружении `struct`.
+exec micromamba run -n struct python /opt/harness/structure.py "$@"
